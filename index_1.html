@@ -1,0 +1,354 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Obamify</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 680px; margin: 2rem auto; padding: 0 1rem; text-align: center; }
+  canvas { width: 100%; max-width: 640px; border-radius: 8px; margin-top: 1rem; background: #222; }
+  button, select, .file-label { font-size: 1rem; padding: .6rem 1rem; margin: .25rem; border-radius: 8px; border: 1px solid #888; background: #fff; cursor: pointer; }
+  progress { width: 100%; margin-top: 1rem; }
+  #status { color: #555; min-height: 1.5rem; }
+  input[type=file] { display: none; }
+</style>
+</head>
+<body>
+
+<h1>Obamify</h1>
+<p>Pick a photo. Its pixels slide into place to form the target.</p>
+
+<label class="file-label">Choose photo
+  <input type="file" id="fileInput" accept="image/*">
+</label>
+<select id="sizeSelect">
+  <option value="256">256 px (fast)</option>
+  <option value="512" selected>512 px</option>
+  <option value="1024">1024 px (slow)</option>
+</select>
+
+<p id="status">Loading target...</p>
+<progress id="progress" value="0" max="1" hidden></progress>
+<canvas id="output" width="512" height="512"></canvas>
+<br>
+<button id="replayButton" hidden>Replay</button>
+<a id="downloadLink" download="obamified.png" hidden><button>Download PNG</button></a>
+
+<script>
+// ================= Settings =================
+const TARGET_URL = "target.jpg";   // the target image, stored next to index.html
+const ITERATIONS = 300;            // more = better quality, slower
+const HOLD_MS = 600;               // pause on the original photo before moving
+const MOVE_MS = 3000;              // how long the pixels take to slide
+const MAX_DELAY = 0.4;             // random start delay per pixel (fraction of the move)
+
+// ================= Page elements =================
+const fileInput    = document.getElementById("fileInput");
+const sizeSelect   = document.getElementById("sizeSelect");
+const statusText   = document.getElementById("status");
+const progressBar  = document.getElementById("progress");
+const outputCanvas = document.getElementById("output");
+const replayButton = document.getElementById("replayButton");
+const downloadLink = document.getElementById("downloadLink");
+
+// ================= Target (prepared once per size, then reused) =================
+let targetImage = null;            // the loaded target picture
+const preparedTargets = new Map(); // size -> { colors, order }
+
+/** Brightness of pixel i in an RGBA array, 0..255 (integer). */
+function brightness(rgba, i) {
+  return Math.round(0.299 * rgba[i * 4] + 0.587 * rgba[i * 4 + 1] + 0.114 * rgba[i * 4 + 2]);
+}
+
+/** Pixel positions sorted darkest to brightest (counting sort, very fast). */
+function sortByBrightness(rgba, count) {
+  const buckets = new Uint32Array(257);
+  for (let i = 0; i < count; i++) buckets[brightness(rgba, i) + 1]++;
+  for (let b = 1; b < 257; b++) buckets[b] += buckets[b - 1];
+  const order = new Uint32Array(count);
+  for (let i = 0; i < count; i++) order[buckets[brightness(rgba, i)]++] = i;
+  return order;
+}
+
+/** Center-crop any image/bitmap to a square and resize it. Returns RGBA pixels. */
+function toSquarePixels(image, size) {
+  const side = Math.min(image.width, image.height);
+  const cropX = (image.width - side) / 2;
+  const cropY = (image.height - side) / 2;
+  const canvas = document.createElement("canvas");
+  canvas.width = canvas.height = size;
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  ctx.imageSmoothingQuality = "high";
+  ctx.drawImage(image, cropX, cropY, side, side, 0, 0, size, size);
+  return ctx.getImageData(0, 0, size, size).data;
+}
+
+function getPreparedTarget(size) {
+  if (!preparedTargets.has(size)) {
+    const colors = toSquarePixels(targetImage, size);
+    const order = sortByBrightness(colors, size * size);
+    preparedTargets.set(size, { colors, order });
+  }
+  return preparedTargets.get(size);
+}
+
+// ================= Rearranging =================
+
+/** Match pixels by brightness rank. assign[target position] = source pixel index. */
+function initialAssignment(srcColors, targetOrder) {
+  const srcOrder = sortByBrightness(srcColors, targetOrder.length);
+  const assign = new Uint32Array(targetOrder.length);
+  for (let rank = 0; rank < targetOrder.length; rank++) {
+    assign[targetOrder[rank]] = srcOrder[rank];
+  }
+  return assign;
+}
+
+/** Squared color difference between source pixel s and target pixel t. */
+function colorError(srcColors, s, tgtColors, t) {
+  const dr = srcColors[s * 4]     - tgtColors[t * 4];
+  const dg = srcColors[s * 4 + 1] - tgtColors[t * 4 + 1];
+  const db = srcColors[s * 4 + 2] - tgtColors[t * 4 + 2];
+  return dr * dr + dg * dg + db * db;
+}
+
+/** One pass: pair up positions randomly, swap their pixels if that lowers the error. */
+function refineOnce(assign, srcColors, tgtColors, shuffled) {
+  // Fisher-Yates shuffle
+  for (let i = shuffled.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    const tmp = shuffled[i]; shuffled[i] = shuffled[j]; shuffled[j] = tmp;
+  }
+  for (let k = 0; k + 1 < shuffled.length; k += 2) {
+    const posA = shuffled[k], posB = shuffled[k + 1];
+    const srcA = assign[posA], srcB = assign[posB];
+
+    const errorNow     = colorError(srcColors, srcA, tgtColors, posA) + colorError(srcColors, srcB, tgtColors, posB);
+    const errorSwapped = colorError(srcColors, srcB, tgtColors, posA) + colorError(srcColors, srcA, tgtColors, posB);
+
+    if (errorSwapped < errorNow) {
+      assign[posA] = srcB;
+      assign[posB] = srcA;
+    }
+  }
+}
+
+const pause = () => new Promise(resolve => setTimeout(resolve, 0)); // lets the page redraw
+
+/** Returns { srcColors, assign }: your photo's pixels and where each one should go. */
+async function computeAssignment(photoBitmap, size) {
+  const target = getPreparedTarget(size);
+  const srcColors = toSquarePixels(photoBitmap, size);
+
+  const assign = initialAssignment(srcColors, target.order);
+  const shuffled = Uint32Array.from({ length: size * size }, (_, i) => i);
+
+  progressBar.hidden = false;
+  progressBar.max = ITERATIONS;
+  for (let it = 0; it < ITERATIONS; it++) {
+    refineOnce(assign, srcColors, target.colors, shuffled);
+    if (it % 5 === 0) {
+      progressBar.value = it;
+      statusText.textContent = `Refining ${it} / ${ITERATIONS}`;
+      await pause();
+    }
+  }
+  progressBar.hidden = true;
+  return { srcColors, assign };
+}
+
+/** The final picture as plain pixels: each target position shows its assigned source pixel. */
+function buildResult(srcColors, assign, size) {
+  const result = new ImageData(size, size);
+  for (let pos = 0; pos < assign.length; pos++) {
+    const s = assign[pos];
+    result.data[pos * 4]     = srcColors[s * 4];
+    result.data[pos * 4 + 1] = srcColors[s * 4 + 1];
+    result.data[pos * 4 + 2] = srcColors[s * 4 + 2];
+    result.data[pos * 4 + 3] = 255;
+  }
+  return result;
+}
+
+// ================= Animation (WebGL: one moving dot per pixel) =================
+//
+// Every pixel of your photo is a dot. It starts at its position in your photo
+// and ends at the position it was assigned in the target. The GPU moves all
+// dots at once, so even 1 million pixels stay smooth.
+
+const VERTEX_SHADER = `
+  attribute vec2 aStart;     // where the pixel is in your photo
+  attribute vec2 aEnd;       // where the pixel goes in the target
+  attribute vec3 aColor;
+  attribute float aDelay;    // random start delay, so pixels move like dust
+  uniform float uTime;       // 0..1 progress of the whole animation
+  uniform float uSize;       // image width in pixels
+  uniform float uPointSize;
+  varying vec3 vColor;
+
+  void main() {
+    float t = clamp((uTime - aDelay) / (1.0 - ${MAX_DELAY.toFixed(2)}), 0.0, 1.0);
+    t = t * t * (3.0 - 2.0 * t);                      // ease in and out
+    vec2 p = mix(aStart, aEnd, t);
+    gl_Position = vec4((p.x + 0.5) / uSize * 2.0 - 1.0,
+                       1.0 - (p.y + 0.5) / uSize * 2.0, 0.0, 1.0);
+    gl_PointSize = uPointSize;
+    vColor = aColor;
+  }`;
+
+const FRAGMENT_SHADER = `
+  precision mediump float;
+  varying vec3 vColor;
+  void main() { gl_FragColor = vec4(vColor, 1.0); }`;
+
+let gl = null;           // WebGL context (null if the browser has none)
+let program = null;
+let scene = null;        // { size, count, buffers }
+let animationFrame = 0;
+
+function compileShader(type, source) {
+  const shader = gl.createShader(type);
+  gl.shaderSource(shader, source);
+  gl.compileShader(shader);
+  if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(shader));
+  return shader;
+}
+
+function setupWebGL() {
+  gl = outputCanvas.getContext("webgl");
+  if (!gl) return;
+  program = gl.createProgram();
+  gl.attachShader(program, compileShader(gl.VERTEX_SHADER, VERTEX_SHADER));
+  gl.attachShader(program, compileShader(gl.FRAGMENT_SHADER, FRAGMENT_SHADER));
+  gl.linkProgram(program);
+  gl.useProgram(program);
+}
+
+/** Upload one array to the GPU and connect it to a shader attribute. */
+function uploadAttribute(name, data, componentCount, type, normalized) {
+  const buffer = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+  gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+  const location = gl.getAttribLocation(program, name);
+  gl.enableVertexAttribArray(location);
+  gl.vertexAttribPointer(location, componentCount, type, normalized, 0, 0);
+  return buffer;
+}
+
+function createScene(srcColors, assign, size) {
+  if (scene) scene.buffers.forEach(b => gl.deleteBuffer(b));
+
+  const count = size * size;
+  const starts = new Float32Array(count * 2);
+  const ends = new Float32Array(count * 2);
+  const colors = new Uint8Array(count * 3);
+  const delays = new Float32Array(count);
+
+  for (let pos = 0; pos < count; pos++) {
+    const s = assign[pos];                         // the source pixel that lands at pos
+    starts[pos * 2]     = s % size;
+    starts[pos * 2 + 1] = Math.floor(s / size);
+    ends[pos * 2]       = pos % size;
+    ends[pos * 2 + 1]   = Math.floor(pos / size);
+    colors[pos * 3]     = srcColors[s * 4];
+    colors[pos * 3 + 1] = srcColors[s * 4 + 1];
+    colors[pos * 3 + 2] = srcColors[s * 4 + 2];
+    delays[pos]         = Math.random() * MAX_DELAY;
+  }
+
+  outputCanvas.width = outputCanvas.height = size;   // 1 canvas pixel per image pixel
+  gl.viewport(0, 0, size, size);
+  gl.uniform1f(gl.getUniformLocation(program, "uSize"), size);
+
+  scene = {
+    size, count,
+    buffers: [
+      uploadAttribute("aStart", starts, 2, gl.FLOAT, false),
+      uploadAttribute("aEnd", ends, 2, gl.FLOAT, false),
+      uploadAttribute("aColor", colors, 3, gl.UNSIGNED_BYTE, true),
+      uploadAttribute("aDelay", delays, 1, gl.FLOAT, false),
+    ],
+  };
+}
+
+/** Draw the dots at animation progress t (0 = your photo, 1 = the result). */
+function drawFrame(t) {
+  const isResting = (t <= 0 || t >= 1);
+  gl.uniform1f(gl.getUniformLocation(program, "uTime"), t);
+  gl.uniform1f(gl.getUniformLocation(program, "uPointSize"), isResting ? 1.0 : 2.0); // bigger dots while moving hide gaps
+  gl.clearColor(0.13, 0.13, 0.13, 1);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+  gl.drawArrays(gl.POINTS, 0, scene.count);
+}
+
+function playAnimation() {
+  cancelAnimationFrame(animationFrame);
+  const startTime = performance.now();
+
+  function step(now) {
+    const t = Math.min(Math.max((now - startTime - HOLD_MS) / MOVE_MS, 0), 1);
+    drawFrame(t);
+    if (t < 1) animationFrame = requestAnimationFrame(step);
+  }
+  animationFrame = requestAnimationFrame(step);
+}
+
+// ================= Page logic =================
+
+function showDownload(srcColors, assign, size) {
+  const canvas = document.createElement("canvas");
+  canvas.width = canvas.height = size;
+  canvas.getContext("2d").putImageData(buildResult(srcColors, assign, size), 0, 0);
+  downloadLink.href = canvas.toDataURL("image/png");
+  downloadLink.hidden = false;
+}
+
+async function handlePhoto(file) {
+  const size = Number(sizeSelect.value);
+  statusText.textContent = "Reading photo...";
+  downloadLink.hidden = true;
+  replayButton.hidden = true;
+  cancelAnimationFrame(animationFrame);
+
+  // 'from-image' applies the iPhone's rotation metadata
+  const bitmap = await createImageBitmap(file, { imageOrientation: "from-image" });
+  const { srcColors, assign } = await computeAssignment(bitmap, size);
+  bitmap.close();
+
+  if (gl) {
+    createScene(srcColors, assign, size);
+    playAnimation();
+    replayButton.hidden = false;
+  } else {
+    // No WebGL: just show the finished picture
+    outputCanvas.width = outputCanvas.height = size;
+    outputCanvas.getContext("2d").putImageData(buildResult(srcColors, assign, size), 0, 0);
+  }
+
+  showDownload(srcColors, assign, size);
+  statusText.textContent = "Done.";
+}
+
+function loadTarget() {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error(`Could not load ${TARGET_URL}`));
+    img.src = TARGET_URL;
+  });
+}
+
+fileInput.addEventListener("change", () => {
+  if (fileInput.files[0]) {
+    handlePhoto(fileInput.files[0]).catch(err => { statusText.textContent = "Error: " + err.message; });
+  }
+});
+replayButton.addEventListener("click", playAnimation);
+
+setupWebGL();
+loadTarget()
+  .then(img => { targetImage = img; getPreparedTarget(Number(sizeSelect.value)); statusText.textContent = "Ready. Choose a photo."; })
+  .catch(err => { statusText.textContent = err.message; });
+</script>
+</body>
+</html>
